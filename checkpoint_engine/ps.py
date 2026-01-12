@@ -256,6 +256,127 @@ class ParameterServer:
                 meta.rdma_device + "@" + meta.p2p_store_addr.split(":")[0]
             ].add(i)
 
+    def _p2p_load_files(
+        self,
+        checkpoint_name: str,
+        *,
+        files: list[str] | None = None,
+        named_tensors: dict[str, torch.Tensor] | None = None,
+        use_shared_memory_pool: bool = False,
+        use_inplace_pin_memory: bool = True,
+    ) -> None:
+        if self._auto_pg and not dist.is_initialized():
+            self.init_process_group()
+        assert dist.is_initialized(), "process group is not initialized"
+        assert self._p2p_store is not None, "p2p store is not initialized"
+
+        logger.info(f"[rank{self._rank}] start to p2p load files for checkpoint {checkpoint_name}")
+
+        metadata = None
+        if self._rank == 0:
+            shared_pin_memory = None
+            if use_shared_memory_pool:
+                assert self._current_shared_memory_pool_user == "", (
+                    f"cannot register checkpoint {checkpoint_name} to shared memory pool, "
+                    f"since checkpoint {self._current_shared_memory_pool_user} is already using shared memory pool."
+                )
+                if not self._memory_pool[self.shared_memory_pool_name]:
+                    # Initialize shared memory pool if empty
+                    # For shared pool, we need to know the structure first. 
+                    # But _register_checkpoint computes it.
+                    pass
+                else:
+                    shared_pin_memory = self._memory_pool[self.shared_memory_pool_name]
+
+            # Rank 0 loads files fully
+            memory_buffers = _register_checkpoint(
+                files=files or [],
+                named_tensors=named_tensors or {},
+                rank=self._rank,
+                shared_pin_memory=shared_pin_memory,
+                inplace_pin=use_inplace_pin_memory if not use_shared_memory_pool else False,
+            )
+
+            buffers_meta = []
+            for buf in memory_buffers:
+                buffers_meta.append((buf.size, buf.metas, buf.buffer.data_ptr()))
+            
+            metadata = {
+                "addr": self._p2p_store.addr,
+                "buffers_meta": buffers_meta,
+            }
+        
+        # Broadcast metadata
+        obj_list = [metadata]
+        dist.broadcast_object_list(obj_list, src=0)
+        metadata = obj_list[0]
+        
+        if self._rank == 0:
+            assert memory_buffers, "memory_buffers should not be empty for rank 0"
+        else:
+            # Followers allocate empty buffers
+            memory_buffers = []
+            buffers_meta = metadata["buffers_meta"]
+            shared_pin_memory = None
+            if use_shared_memory_pool:
+                 # Check if pool initialized
+                 if not self._memory_pool[self.shared_memory_pool_name]:
+                      # Alloc new pool matching Rank 0 structure
+                      # But here we construct memory_buffers manually, so we don't need to do anything special
+                      # The shared pool will be populated by these buffers later
+                      pass
+                 else:
+                      shared_pin_memory = self._memory_pool[self.shared_memory_pool_name]
+            
+            for idx, (size, metas, _) in enumerate(buffers_meta):
+                if shared_pin_memory:
+                    assert idx < len(shared_pin_memory)
+                    assert shared_pin_memory[idx].size == size
+                    buffer = shared_pin_memory[idx].buffer
+                else:
+                    buffer = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+                
+                memory_buffers.append(
+                    MemoryBuffer(buffer=buffer, size=size, metas=metas, manually_pinned=False)
+                )
+
+        # Store in memory pool
+        if use_shared_memory_pool:
+            if not self._memory_pool[self.shared_memory_pool_name]:
+                 self._memory_pool[self.shared_memory_pool_name] = memory_buffers
+            self._current_shared_memory_pool_user = checkpoint_name
+        else:
+            self._memory_pool[checkpoint_name] = memory_buffers
+
+        # Register P2P
+        self._register_parameters_to_p2p_store(checkpoint_name)
+        
+        # Barrier to ensure Rank 0 (and everyone) has registered
+        dist.barrier()
+        
+        # Followers pull data
+        if self._rank != 0:
+            target_addr = metadata["addr"]
+            buffers_meta = metadata["buffers_meta"]
+            buf_ptrs = []
+            remote_ptrs = []
+            lens = []
+            
+            for idx, (size, _, remote_ptr) in enumerate(buffers_meta):
+                 buf_ptrs.append(memory_buffers[idx].buffer.data_ptr())
+                 remote_ptrs.append(remote_ptr)
+                 lens.append(size)
+            
+            logger.info(f"[rank{self._rank}] start pulling {len(buf_ptrs)} buffers from {target_addr}...")
+            self._p2p_store.batch_transfer_sync_read(target_addr, buf_ptrs, remote_ptrs, lens)
+            logger.info(f"[rank{self._rank}] pull finished")
+            # Sync to ensure data is visible
+            self.device_manager.device_module.synchronize()
+
+        # Barrier to ensure everyone finished using Rank 0's memory (so Rank 0 doesn't unregister if we were to clean up immediately, though we don't here)
+        dist.barrier()
+        logger.info(f"[rank{self._rank}] p2p load files finished")
+
     def register_checkpoint(
         self,
         checkpoint_name: str,
@@ -264,6 +385,7 @@ class ParameterServer:
         named_tensors: dict[str, torch.Tensor] | None = None,
         use_shared_memory_pool: bool = False,
         use_inplace_pin_memory: bool = True,
+        use_initial_p2p: bool = False,
     ) -> None:
         """
         Register a checkpoint to the parameter server. Both files and named_tensors will be registered together.
@@ -281,12 +403,24 @@ class ParameterServer:
                 please unregister the current user of the shared memory pool using `unregister_checkpoint` with `force=True`.
             use_inplace_pin_memory: If True (default), allows inplace pin memory for /dev/shm/ safetensors files.
                 This option is ignored when ``use_shared_memory_pool`` is True.
+            use_initial_p2p: If True, only rank 0 loads the files and distributes them to other ranks via P2P.
+                This allows avoiding IO bottleneck when all ranks load the same files from a slow file system (e.g. HDD/S3).
         """
         if self.device_manager.device_type != "cuda" and use_inplace_pin_memory:
             logger.warning(
                 f"[rank{self._rank}] Only cuda devices support in-place pin memory, set use_inplace_pin_memory to False"
             )
             use_inplace_pin_memory = False
+        
+        if use_initial_p2p:
+            return self._p2p_load_files(
+                checkpoint_name,
+                files=files,
+                named_tensors=named_tensors,
+                use_shared_memory_pool=use_shared_memory_pool,
+                use_inplace_pin_memory=use_inplace_pin_memory,
+            )
+
         try:
             if use_shared_memory_pool:
                 logger.info(
